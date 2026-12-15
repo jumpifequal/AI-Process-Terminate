@@ -1,7 +1,21 @@
-# AI Process-Terminate
+# AI Process-Terminate 2.04
 
 A lightweight Windows utility that terminates desktop AI assistant processes
 (Claude, Copilot, Perplexity, Codex, …) in one shot — no admin rights needed.
+
+## Choose a download
+
+| Windows architecture | Archive |
+|---|---|
+| 64-bit (x64) | `AIProcess-Terminate_64b_v204.zip` |
+| 32-bit (x86) | `AIProcess-Terminate_32b_v204.zip` |
+| Both | `AIProcess-Terminate_v204.zip` |
+
+Extract the matching folder and keep the INI file beside the executable.
+When upgrading, back up your custom keywords before replacing files.
+
+Version 2.04 verifies process ownership and identity and requires an exact
+automatic-mode switch. See the [changelog](CHANGELOG.md) for details.
 
 ---
 
@@ -17,8 +31,8 @@ accumulate background processes over time. This can cause:
   app window is closed.
 
 Killing them from Task Manager is tedious when there are 5–15 scattered
-processes per tool. AI Process-Terminate groups them by tool and removes the whole tree
-in one keypress.
+processes per tool. AI Process-Terminate groups matching processes by tool
+so you can close the selected groups together.
 
 ---
 
@@ -33,7 +47,10 @@ in one keypress.
    that processes that respawn are caught and killed too.
 
 Only processes owned by the **current user** are affected. System processes and
-processes owned by other users are skipped gracefully.
+processes owned by other users are skipped gracefully. Both scanning and
+termination check the process token's user SID. Unverifiable processes are
+skipped. Before termination the application checks the executable name and
+creation time on the same handle to guard against process ID reuse.
 
 Windows services and other non-interactive Session 0 processes are excluded
 from both the dialog counts and termination, even if their names match a
@@ -145,6 +162,9 @@ and no message.
 | `-auto`       | Kill all detected tools silently, no dialog             |
 | `/auto`       | Same as `-auto` (Windows-style slash accepted)          |
 
+Automatic mode requires an exact, case-sensitive argument. For example,
+`-automatic` and `/auto=false` leave the confirmation dialog enabled.
+
 ---
 
 ## Exit codes
@@ -202,7 +222,7 @@ The build script compiles `resource.rc` with `rc.exe`, which bundles:
 | Version info | `VERSIONINFO` block — file/product version, description, original filename |
 
 The C++ source is then compiled with `/W4 /WX /utf-8` (warnings as errors, UTF-8 source) and linked
-against `psapi.lib`, `comctl32.lib`, and `user32.lib`. No third-party
+against `psapi.lib`, `comctl32.lib`, `user32.lib`, `advapi32.lib` and `shell32.lib`. No third-party
 libraries are required.
 
 ---

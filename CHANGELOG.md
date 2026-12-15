@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.04]
+
+### Fixed
+
+- Automatic mode now requires an exact `-auto` or `/auto` argument. A path or longer option containing either string can no longer skip confirmation.
+
+### Security
+
+- Both the selection dialog and automatic mode skip processes owned by other users and those whose ownership cannot be verified.
+- The application checks the executable name and creation time before termination to avoid closing an unrelated process when Windows reuses a process ID.
+
+---
+
 ## [2.03]
 
 * fix: exclude Windows services and other Session 0 processes from category counts and every termination pass, including automatic mode

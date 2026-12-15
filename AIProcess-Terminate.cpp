@@ -10,10 +10,12 @@
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "comctl32.lib")
-// UAC manifest level set to asInvoker in build.bat via /MANIFESTUAC linker flag.
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
 
 
 #include <windows.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -131,6 +133,55 @@ static bool IsDesktopProcess(DWORD pid)
     return ProcessIdToSessionId(pid, &sessionId) && sessionId != 0;
 }
 
+static bool AutoRequested(const wchar_t* args)
+{
+    // Supply argv[0] so Windows parses every supplied argument uniformly.
+    const std::wstring command = std::wstring(L"app ") + args;
+    int count = 0;
+    LPWSTR* argv = CommandLineToArgvW(command.c_str(), &count);
+    if (!argv) return false;
+    bool automatic = false;
+    for (int i = 1; i < count; ++i)
+        if (wcscmp(argv[i], L"-auto") == 0 || wcscmp(argv[i], L"/auto") == 0)
+            automatic = true;
+    LocalFree(argv);
+    return automatic;
+}
+
+struct ProcessUser {
+    alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+
+    PSID Read(HANDLE process)
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return nullptr;
+        DWORD size = 0;
+        const BOOL ok = GetTokenInformation(token, TokenUser, storage, sizeof(storage), &size);
+        CloseHandle(token);
+        return ok ? reinterpret_cast<TOKEN_USER*>(storage)->User.Sid : nullptr;
+    }
+};
+
+// Check the actual handle used for the operation. Reject processes created
+// after enumeration began, even if a recycled PID has the same image name.
+static bool EligibleProcess(HANDLE process, const PROCESSENTRY32W& entry,
+                            const FILETIME& beforeSnapshot, PSID caller)
+{
+    if (!caller || GetProcessId(process) != entry.th32ProcessID ||
+        !IsDesktopProcess(entry.th32ProcessID)) return false;
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user) ||
+        CompareFileTime(&created, &beforeSnapshot) > 0) return false;
+    ProcessUser target;
+    PSID owner = target.Read(process);
+    if (!owner || !EqualSid(caller, owner)) return false;
+    std::wstring path(32768, L'\0');
+    DWORD size = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(process, 0, path.data(), &size)) return false;
+    const wchar_t* slash = wcsrchr(path.c_str(), L'\\');
+    return slash && _wcsicmp(slash + 1, entry.szExeFile) == 0;
+}
+
 // ---------------------------------------------------------------------------
 // Counts running instances per keyword.
 // Returns only categories that have at least one running process.
@@ -148,8 +199,13 @@ static std::vector<CategoryInfo> ScanCategories(const std::vector<std::wstring>&
         cats.push_back(std::move(ci));
     }
 
+    ProcessUser current;
+    PSID caller = current.Read(GetCurrentProcess());
+    if (!caller) return {};
+    FILETIME beforeSnapshot;
+    GetSystemTimePreciseAsFileTime(&beforeSnapshot);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return cats; // return empty counts
+    if (snap == INVALID_HANDLE_VALUE) return {};
 
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
@@ -158,7 +214,14 @@ static std::vector<CategoryInfo> ScanCategories(const std::vector<std::wstring>&
     {
         do
         {
-            if (!IsDesktopProcess(pe.th32ProcessID)) continue;
+            if (std::none_of(cats.begin(), cats.end(), [&](const CategoryInfo& cat) {
+                return MatchesKeyword(pe.szExeFile, cat.keyword);
+            })) continue;
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!process) continue;
+            const bool eligible = EligibleProcess(process, pe, beforeSnapshot, caller);
+            CloseHandle(process);
+            if (!eligible) continue;
             for (auto& cat : cats)
                 if (MatchesKeyword(pe.szExeFile, cat.keyword))
                     ++cat.count;
@@ -488,8 +551,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
 // ===========================================================================
 {
     // Check for -auto / /auto flag: terminate all without showing the dialog.
-    const bool autoMode = (wcsstr(lpCmdLine, L"-auto") != nullptr ||
-                           wcsstr(lpCmdLine, L"/auto") != nullptr);
+    const bool autoMode = AutoRequested(lpCmdLine);
 
     // ── 1. SCAN ───────────────────────────────────────────────────────────────
     const std::vector<std::wstring> targetNames = LoadTargetNames();
@@ -525,6 +587,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
     bool      foundAny   = true;
     int       iterations = 0;
     const int MAX_IT     = 20;
+    ProcessUser current;
+    PSID caller = current.Read(GetCurrentProcess());
+    if (!caller) return 1;
 
     // The extra pass only verifies the result of the last termination attempt.
     while (foundAny && iterations <= MAX_IT)
@@ -532,6 +597,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
         foundAny = false;
         ++iterations;
 
+        FILETIME beforeSnapshot;
+        GetSystemTimePreciseAsFileTime(&beforeSnapshot);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) break;
 
@@ -546,7 +613,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 for (const auto& kw : selectedKeywords)
                     if (MatchesKeyword(pe.szExeFile, kw)) { match = true; break; }
                 if (!match) continue;
-                if (!IsDesktopProcess(pe.th32ProcessID)) continue;
 
                 const DWORD      pid  = pe.th32ProcessID;
                 const std::wstring nm = pe.szExeFile;
@@ -561,28 +627,25 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                     const DWORD err  = GetLastError();
                     // Invalid PID means the process exited after the snapshot.
                     if (err == ERROR_INVALID_PARAMETER) continue;
-                    foundAny = true;
                     HANDLE      hChk = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
                     if (hChk != nullptr)
                     {
-                        foundAny = true;
+                        const bool eligible = EligibleProcess(hChk, pe, beforeSnapshot, caller);
                         CloseHandle(hChk);
+                        if (!eligible) continue;
+                        foundAny = true;
                         errors << L"[ERROR] Failed to terminate " << nm
                                << L" (PID " << pid << L"): "
                                << GetWin32ErrorMessage(err)
                                << L" (" << err << L")\n";
                         exitCode = 1;
                     }
-                    else if (iterations > MAX_IT)
-                    {
-                        errors << L"[ERROR] Cannot verify " << nm << L" (PID " << pid
-                               << L"): " << GetWin32ErrorMessage(err) << L" (" << err << L")\n";
-                    }
                     continue;
                 }
 
                 // A snapshot may still contain a process that has already exited.
-                if (WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0)
+                if (!EligibleProcess(hProc, pe, beforeSnapshot, caller) ||
+                    WaitForSingleObject(hProc, 0) != WAIT_TIMEOUT)
                 {
                     CloseHandle(hProc);
                     continue;
